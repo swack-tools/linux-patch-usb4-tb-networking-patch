@@ -1,0 +1,37 @@
+--- a/drivers/thunderbolt/tunnel.c
++++ b/drivers/thunderbolt/tunnel.c
+@@ -93,6 +93,10 @@
+ MODULE_PARM_DESC(dma_credits, "specify custom credits for DMA tunnels (default: "
+                 __MODULE_STRING(TB_DMA_CREDITS) ")");
+ 
++static bool dual_dma;
++module_param(dual_dma, bool, 0444);
++MODULE_PARM_DESC(dual_dma, "budget for two DMA tunnels on AUX-only host routers");
++
+ static bool bw_alloc_mode = true;
+ module_param(bw_alloc_mode, bool, 0444);
+ MODULE_PARM_DESC(bw_alloc_mode,
+@@ -136,8 +140,21 @@
+ 
+ 	if (tb_acpi_is_xdomain_allowed()) {
+ 		spare = min_not_zero(sw->max_dma_credits, dma_credits);
+-		/* Add some credits for potential second DMA tunnel */
+-		spare += TB_MIN_DMA_CREDITS;
++		/*
++		 * On a host with only a one-credit DP AUX preference, the
++		 * DP calculation below otherwise consumes all but one
++		 * credit after the first DMA tunnel. Budget for a second
++		 * equal request only if both fit within baMaxHI and we
++		 * can still budget one AUX credit per numbered port.
++		 */
++		if (dual_dma && !tb_route(sw) && sw->min_dp_aux_credits == 1 &&
++		    !sw->min_dp_main_credits && spare > TB_MIN_DMA_CREDITS &&
++		    (unsigned int)spare <= sw->max_dma_credits / 2 &&
++		    (int)tb_usable_credits(port) >= usb3 + pcie + 2 * spare +
++						   sw->config.max_port_number)
++			spare *= 2;
++		else
++			spare += TB_MIN_DMA_CREDITS;
+ 	} else {
+ 		spare = 0;
+ 	}

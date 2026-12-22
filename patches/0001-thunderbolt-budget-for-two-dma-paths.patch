@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swackhamer <swackhamer@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:42:27 +0000
+Subject: [RFC PATCH] thunderbolt: Budget for two DMA paths on AUX-only host
+ routers
+
+Two hosts behind different downstream ports of a USB4 dock can
+share the same ingress adapter on the receiving host router. When
+the DP minimum is one AUX credit and zero MAIN credits, the DP
+stream calculation consumes every credit outside the USB3, PCIe
+and DMA budgets. Reserving one DMA request plus one credit leaves
+the second receive path with just one credit.
+
+On the host router, reserve two full requests when the router's DMA
+preference covers both and the remaining budget can still supply
+one AUX credit per numbered adapter. Use the maximum port number as
+a conservative bound on the number of DP IN adapters. Retain the
+existing fallback when either budget is tight. This changes the
+static DP stream limit even with no active DMA paths.
+
+Test two RX paths through distinct dock ports, release and reconnect
+one path and check both sides of the budget limits. With the default
+request the new shared-hop test gets 14 and 1 credits before this
+change and 14 and 14 afterwards.
+
+An opt-in prototype on Ubuntu 7.0.0-48-generic with dma_credits=8
+changed the shared hop from 8 and 1 to 8 and 8 credits. Two concurrent
+10-second iperf3 runs with four streams per peer delivered 14.672
+Gb/s combined on stock and 22.726 Gb/s with the prototype. Attachment
+order differed. RX misses and TCP retransmissions persisted.
+
+OpenAI Codex assisted with diagnosing the two-peer imbalance and
+drafted the allocator change, tests and changelog from a request to
+prepare an RFC using the prototype and measured results. It ran the
+Thunderbolt KUnit suite in QEMU and checked the iperf3 data.
+---
+RFC questions for maintainers
+  Is baMaxHI a suitable conservative ceiling for the combined reserve?
+  Does counting numbered adapters leave sufficient AUX headroom for
+  all supported topologies, or should this use a different bound?
+
+Only the opt-in prototype has been exercised on hardware. Mixed display,
+PCIe and USB3 traffic and the default request still need hardware tests.
+The v7.4 KUnit suite passes in QEMU at the default. The shared-hop test
+also passes with thunderbolt.dma_credits=8.
+
+ drivers/thunderbolt/test.c   | 78 ++++++++++++++++++++++++++++++++++++
+ drivers/thunderbolt/tunnel.c | 18 +++++++--
+ 2 files changed, 93 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/thunderbolt/test.c b/drivers/thunderbolt/test.c
+index c8c648f31107ffa6ddc929f0f2ea8d587071ac02..2b1ba5239a2486fa4199c203ed9e8346fa353818 100644
+--- a/drivers/thunderbolt/test.c
++++ b/drivers/thunderbolt/test.c
+@@ -2414,6 +2414,82 @@ static void tb_test_credit_alloc_dma_multiple(struct kunit *test)
+ 	tb_tunnel_put(tunnel2);
+ }
+ 
++/*
++ * Two RX paths through a dock share the host lane adapter. Pass zero
++ * for second if both paths should receive the full request.
++ */
++static void tb_test_dma_rx_pair(struct kunit *test, unsigned int total,
++				unsigned int max_dma, unsigned int dp_main,
++				unsigned int second)
++{
++	struct tb_switch *host, *dev;
++	struct tb_port *nhi, *lane;
++	struct tb_tunnel *a, *b;
++	unsigned int first;
++
++	host = alloc_host_usb4(test);
++	KUNIT_ASSERT_NOT_NULL(test, host);
++	dev = alloc_dev_usb4(test, host, 0x1, true);
++	KUNIT_ASSERT_NOT_NULL(test, dev);
++
++	host->max_usb3_credits = 24;
++	host->max_pcie_credits = 32;
++	host->max_dma_credits = max_dma;
++	host->min_dp_main_credits = dp_main;
++	nhi = &host->ports[7];
++	lane = &host->ports[1];
++	lane->total_credits = total;
++
++	a = tb_tunnel_alloc_dma(NULL, nhi, &dev->ports[3], -1, -1, 8, 1);
++	KUNIT_ASSERT_NOT_NULL(test, a);
++	b = tb_tunnel_alloc_dma(NULL, nhi, &dev->ports[5], -1, -1, 9, 2);
++	KUNIT_ASSERT_NOT_NULL(test, b);
++
++	KUNIT_ASSERT_EQ(test, a->paths[0]->path_length, 2);
++	KUNIT_ASSERT_EQ(test, b->paths[0]->path_length, 2);
++
++	/* The first hop carries the full DMA request. */
++	first = a->paths[0]->hops[0].initial_credits;
++	KUNIT_ASSERT_GT(test, first, 1U);
++	if (!second)
++		second = first;
++
++	KUNIT_EXPECT_PTR_EQ(test, a->paths[0]->hops[1].in_port, lane);
++	KUNIT_EXPECT_PTR_EQ(test, b->paths[0]->hops[1].in_port, lane);
++	KUNIT_EXPECT_EQ(test, b->paths[0]->hops[0].initial_credits, first);
++	KUNIT_EXPECT_EQ(test, a->paths[0]->hops[1].initial_credits, first);
++	KUNIT_EXPECT_EQ(test, b->paths[0]->hops[1].initial_credits, second);
++	KUNIT_EXPECT_EQ(test, lane->dma_credits, first + second);
++
++	/* Reconnect the first peer while the other path stays active. */
++	tb_tunnel_put(a);
++	KUNIT_EXPECT_EQ(test, lane->dma_credits, second);
++	a = tb_tunnel_alloc_dma(NULL, nhi, &dev->ports[3], -1, -1, 8, 1);
++	KUNIT_ASSERT_NOT_NULL(test, a);
++	KUNIT_EXPECT_EQ(test, a->paths[0]->hops[1].initial_credits, first);
++	tb_tunnel_put(a);
++	tb_tunnel_put(b);
++	KUNIT_EXPECT_EQ(test, lane->dma_credits, 0U);
++}
++
++static void tb_test_credit_alloc_dma_peers(struct kunit *test)
++{
++	tb_test_dma_rx_pair(test, 128, 32, 0, 0);
++
++	/* Exact fit: 2 control + 24 USB3 + 32 PCIe + 13 AUX + 28 DMA. */
++	tb_test_dma_rx_pair(test, 99, 28, 0, 0);
++}
++
++static void tb_test_credit_alloc_dma_limits(struct kunit *test)
++{
++	/* One credit short of the AUX headroom or the DMA preference. */
++	tb_test_dma_rx_pair(test, 98, 28, 0, 1);
++	tb_test_dma_rx_pair(test, 128, 27, 0, 1);
++
++	/* With DP MAIN, 27 two-credit streams leave 16 for DMA. */
++	tb_test_dma_rx_pair(test, 128, 32, 1, 2);
++}
++
+ static struct tb_tunnel *TB_TEST_PCIE_TUNNEL(struct kunit *test,
+ 			struct tb_switch *host, struct tb_switch *dev)
+ {
+@@ -3170,6 +3246,8 @@ static struct kunit_case tb_test_cases[] = {
+ 	KUNIT_CASE(tb_test_credit_alloc_usb3),
+ 	KUNIT_CASE(tb_test_credit_alloc_dma),
+ 	KUNIT_CASE(tb_test_credit_alloc_dma_multiple),
++	KUNIT_CASE(tb_test_credit_alloc_dma_peers),
++	KUNIT_CASE(tb_test_credit_alloc_dma_limits),
+ 	KUNIT_CASE(tb_test_credit_alloc_all),
+ 	KUNIT_CASE(tb_test_property_parse),
+ 	KUNIT_CASE(tb_test_property_format),
+diff --git a/drivers/thunderbolt/tunnel.c b/drivers/thunderbolt/tunnel.c
+index 2b911372001c03a39bf0d933503bb092aa85f083..6b41d3e92f68618c5b6b86ca6d67b39d352badf5 100644
+--- a/drivers/thunderbolt/tunnel.c
++++ b/drivers/thunderbolt/tunnel.c
+@@ -135,18 +135,30 @@ static unsigned int tb_available_credits(const struct tb_port *port,
+ 	int credits, usb3, pcie, spare;
+ 	size_t ndp;
+ 
++	credits = tb_usable_credits(port);
+ 	usb3 = tb_acpi_may_tunnel_usb3() ? sw->max_usb3_credits : 0;
+ 	pcie = tb_acpi_may_tunnel_pcie() ? sw->max_pcie_credits : 0;
+ 
+ 	if (tb_acpi_is_xdomain_allowed()) {
+ 		spare = min_not_zero(sw->max_dma_credits, dma_credits);
+-		/* Add some credits for potential second DMA tunnel */
+-		spare += TB_MIN_DMA_CREDITS;
++		/*
++		 * With one AUX credit and no MAIN credits the DP calculation
++		 * below takes every credit we do not set aside. On the host
++		 * router, budget for two full DMA paths if both fit within
++		 * the router preference and we can still cover one AUX path
++		 * per numbered adapter, an upper bound on DP IN adapters.
++		 */
++		if (!tb_route(sw) && sw->min_dp_aux_credits == 1 &&
++		    !sw->min_dp_main_credits && spare > TB_MIN_DMA_CREDITS &&
++		    spare <= sw->max_dma_credits / 2 &&
++		    credits - usb3 - pcie >= 2 * spare + sw->config.max_port_number)
++			spare *= 2;
++		else
++			spare += TB_MIN_DMA_CREDITS;
+ 	} else {
+ 		spare = 0;
+ 	}
+ 
+-	credits = tb_usable_credits(port);
+ 	if (tb_acpi_may_tunnel_dp()) {
+ 		/*
+ 		 * Maximum number of DP streams possible through the
+
+base-commit: 87b69755cfd30f028f8f8822a7f1ea88036f7d88
